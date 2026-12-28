@@ -1,0 +1,158 @@
+name: Verify and attest Gisrailview 2.19.5
+on:
+  push:
+    branches: [release/v2.19.5]
+    paths: ['.github/workflows/publish.yml']
+permissions:
+  contents: read
+concurrency: release-2.19.5
+env:
+  EXE: Gisrailview-portable-2.19.5.exe
+  CHECKED_SHA: beb0d87232870a320fc2f7a24523f53ddeb2dabe68279da630025d68b5595df4
+jobs:
+  scan:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify and extract the release candidate
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = [System.IO.File]::Create((Join-Path $PWD 'build.tar.xz'))
+          try {
+            Get-ChildItem 'payload/part-*' | Sort-Object Name | ForEach-Object {
+              $part = $_.OpenRead()
+              try { $part.CopyTo($archive) } finally { $part.Dispose() }
+            }
+          } finally { $archive.Dispose() }
+          if ((Get-FileHash 'build.tar.xz').Hash -ne '72083021df220b6e48977c901d8ca7eaaa5b8fddcaad6f94d570e1bc75783b8e') { throw 'Unexpected archive' }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          tar.exe -xf build.tar.xz -C dist $env:EXE "$env:EXE.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Release extraction failed' }
+          if ((Get-FileHash "dist/$env:EXE").Hash -ne $env:CHECKED_SHA) { throw 'Wrong EXE' }
+      - name: Verify with Microsoft Defender on the hosted runner
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = $env:EXE
+          $target = Join-Path (Join-Path $env:USERPROFILE 'Downloads') $name
+          New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+          $expected = (Get-Content "dist/$name.json" -Raw | ConvertFrom-Json).sha256
+          if ($expected -ne $env:CHECKED_SHA) { throw 'Unexpected EXE manifest' }
+          try {
+            if (!(Get-MpComputerStatus).AntivirusEnabled) { throw 'Defender is not active on this runner' }
+            try { Update-MpSignature } catch { Write-Warning $_.Exception.Message }
+            # Defender can restart its provider after an engine update.
+            $status = $null
+            foreach ($i in 1..20) {
+              Start-Sleep 3
+              try { $status = Get-MpComputerStatus } catch { continue }
+              if ($status.AntivirusEnabled -and $status.AntivirusSignatureAge -lt 2) { break }
+            }
+            $status | Format-List AntivirusEnabled,AntivirusSignatureVersion,AntivirusSignatureLastUpdated,AntivirusSignatureAge
+            if (!$status.AntivirusEnabled) { throw 'Service unavailable' }
+            $scanner = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+            $platform = Get-ChildItem 'C:\ProgramData\Microsoft\Windows Defender\Platform' -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($platform -and (Test-Path (Join-Path $platform.FullName 'MpCmdRun.exe'))) {
+              $scanner = Join-Path $platform.FullName 'MpCmdRun.exe'
+            }
+            # Harden this disposable hosted runner before copying the release candidate to Downloads.
+            Set-MpPreference -DisableRealtimeMonitoring $false
+            $prefs = Get-MpPreference
+            foreach ($p in $prefs.ExclusionPath) {
+              if ($p -and $p -notmatch '^N/A') { Remove-MpPreference -ExclusionPath $p -ErrorAction Continue }
+            }
+            if ($prefs.ExclusionExtension -contains 'exe') { Remove-MpPreference -ExclusionExtension 'exe' }
+            foreach ($i in 1..15) {
+              Start-Sleep 2
+              $protection = Get-MpComputerStatus
+              if ($protection.RealTimeProtectionEnabled) { break }
+            }
+            $protection | Format-List AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled,AntivirusSignatureVersion
+            if (!$protection.RealTimeProtectionEnabled) { throw 'Real-time protection unavailable on the hosted runner' }
+            Copy-Item "dist/$name" $target
+            Start-Sleep 4
+            if ((Get-FileHash $target).Hash -ne $expected) { throw 'Unexpected SHA256' }
+            Write-Host "SHA256 $expected"
+            $signature = Get-AuthenticodeSignature -FilePath $target
+            Write-Host "Authenticode $($signature.Status)"
+            if ($signature.Status -ne 'NotSigned') { throw 'Unexpected signature state' }
+            & $scanner -CheckExclusion -Path $target
+            if ($LASTEXITCODE -ne 1) { throw 'File may be excluded from scanning' }
+            $result = & $scanner -Scan -ScanType 3 -File $target
+            $rc = $LASTEXITCODE
+            $result | Write-Output
+            if ($status.AntivirusSignatureAge -ge 2) { throw 'Outdated definitions' }
+            if ($rc -ne 0 -or $result -match 'skipped' -or !($result -match 'found no threats')) {
+              throw 'Defender did not confirm a completed, clean scan'
+            }
+            if (!(Get-MpComputerStatus).RealTimeProtectionEnabled) { throw 'Real-time protection stopped' }
+            if ((Get-FileHash $target).Hash -ne $expected) { throw 'File changed during scan' }
+            $test = Start-Process -FilePath $target -ArgumentList '--self-test' -Wait -PassThru
+            if ($test.ExitCode -ne 0) { throw 'SEA smoke test failed' }
+            Write-Host 'Windows self-test passed'
+            if ((Get-FileHash "dist/$name").Hash -ne $expected) { throw 'Build changed after scan' }
+          } finally {
+            Get-MpThreat -ErrorAction Continue | Format-List ThreatID,ThreatName,SeverityID,IsActive
+          }
+  publish:
+    needs: scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Assemble the Defender-checked Windows executable and verify its digest
+        run: |
+          set -euo pipefail
+          cat payload/part-* > build.tar.xz
+          echo '72083021df220b6e48977c901d8ca7eaaa5b8fddcaad6f94d570e1bc75783b8e  build.tar.xz' | sha256sum -c -
+          tar -xJf build.tar.xz --no-same-owner "$EXE" "$EXE.json" SHA256SUMS
+          echo "$CHECKED_SHA  $EXE" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          file "$EXE" | grep -F 'PE32+ executable'
+          test "$(jq -r .sha256 "$EXE.json")" = "$CHECKED_SHA"
+          test "$(jq -r .name "$EXE.json")" = "$EXE"
+          test "$(jq -r .size "$EXE.json")" = "$(stat --format=%s "$EXE")"
+      - name: Attest the release artifact
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: Gisrailview-portable-2.19.5.exe
+          create-storage-record: false
+      - name: Verify GitHub provenance and publish the checked executable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+          ATTESTATION: ${{ steps.provenance.outputs.attestation-url }}
+        run: |
+          set -euo pipefail
+          cp "$BUNDLE" "$EXE.sigstore.json"
+          gh attestation verify "$EXE" --repo "$GITHUB_REPOSITORY" --bundle "$EXE.sigstore.json"
+          printf '\n[Подтверждение GitHub для этого EXE](%s)\n' "$ATTESTATION" >> notes.md
+          echo "$CHECKED_SHA  $EXE" | sha256sum -c -
+          gh release create v2.19.5 "$EXE" "$EXE.json" SHA256SUMS "$EXE.sigstore.json" \
+            --target main --prerelease --latest=false --notes-file notes.md \
+            --title "Gisrailview 2.19.5 · Проверка переносной сборки" -R "$GITHUB_REPOSITORY"
+      - name: Verify the anonymous download against the scan and the published attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir verify && cd verify
+          for name in "$EXE" "$EXE.json" SHA256SUMS "$EXE.sigstore.json"; do
+            curl -fsSL --retry 5 --retry-all-errors --max-time 150 -o "$name" "https://github.com/$GITHUB_REPOSITORY/releases/download/v2.19.5/$name"
+          done
+          echo "$CHECKED_SHA  $EXE" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          cmp "$EXE.sigstore.json" "../$EXE.sigstore.json"
+          gh attestation verify "$EXE" --repo "$GITHUB_REPOSITORY"
