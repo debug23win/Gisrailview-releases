@@ -1,0 +1,40 @@
+name: Publish Gisrailview portable 2.19.2
+on:
+  push:
+    branches: [release/v2.19.2]
+    paths: ['.github/workflows/publish.yml']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the tested portable executable
+        run: |
+          set -euo pipefail
+          cat payload/part-* > build.tar.xz
+          echo 'd0356204c61591f989449312e747378d28db6f4424628c1738f7705ff0660449  build.tar.xz' | sha256sum -c -
+          tar -xJf build.tar.xz --no-same-owner Gisrailview-portable-2.19.2.exe Gisrailview-portable-2.19.2.exe.json SHA256SUMS
+          sha256sum -c SHA256SUMS
+          file Gisrailview-portable-2.19.2.exe | grep -F 'PE32+ executable'
+      - name: Publish standalone Windows x64 build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create v2.19.2 Gisrailview-portable-2.19.2.exe Gisrailview-portable-2.19.2.exe.json SHA256SUMS \
+            --target main --prerelease --latest=false --notes-file notes.md \
+            --title "Gisrailview 2.19.2 · Вокзалы, станции ВСМ-1 и экспорт DWG" -R "$GITHUB_REPOSITORY"
+      - name: Check the public downloads
+        run: |
+          set -euo pipefail
+          mkdir verify
+          cd verify
+          for name in Gisrailview-portable-2.19.2.exe Gisrailview-portable-2.19.2.exe.json; do
+            curl -fsSL --retry 5 --retry-all-errors --max-time 120 -o "$name" "https://github.com/$GITHUB_REPOSITORY/releases/download/v2.19.2/$name"
+          done
+          sha256sum -c ../SHA256SUMS
